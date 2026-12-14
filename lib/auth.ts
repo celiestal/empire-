@@ -1,10 +1,9 @@
 import { createHmac, randomBytes, scrypt as scryptCb, timingSafeEqual } from "node:crypto";
 import { promisify } from "node:util";
-import type { PremiumFeature, User } from "@/lib/types";
 
 const scrypt = promisify(scryptCb) as (pw: string, salt: Buffer, len: number) => Promise<Buffer>;
 
-export const SESSION_COOKIE = "empire_session";
+export const SESSION_COOKIE = "proc_session";
 const SESSION_DAYS = 30;
 
 export async function hashPassword(password: string): Promise<string> {
@@ -69,15 +68,10 @@ export function readSessionToken(token: string | undefined, nowMs: number = Date
 
 export const SESSION_MAX_AGE_SECONDS = SESSION_DAYS * 86_400;
 
-/** The site owner (OWNER_EMAIL) gets every feature free and runs the agent platform. */
-export function isOwner(user: Pick<User, "email"> | null): boolean {
+/** Only the OWNER_EMAIL account can sign in. */
+export function isOwnerEmail(email: string): boolean {
   const owner = process.env.OWNER_EMAIL?.trim().toLowerCase();
-  return !!user && !!owner && user.email === owner;
-}
-
-export function hasFeature(user: Pick<User, "email" | "plan"> | null, _feature: PremiumFeature): boolean {
-  if (!user) return false;
-  return isOwner(user) || user.plan === "premium";
+  return !!owner && normalizeEmail(email) === owner;
 }
 
 export function normalizeEmail(email: string): string {

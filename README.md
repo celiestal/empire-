@@ -1,71 +1,47 @@
-# Empire
+# Procurement Agent
 
-A website for planning, writing and editing short-form videos, plus an AI agent team that runs the owner's online business with approval gates.
+A private web app that finds federal product contracts on SAM.gov, reads the solicitation documents, and works out whether a small reseller can fill them at a profit. It never submits bids, emails suppliers, accepts quotes, orders, or pays: those stay with the owner, and any future automation of them goes through the Approvals page.
 
-## What's in it
+## What it does today (first milestone)
 
-| Area | Who | What it does |
-| --- | --- | --- |
-| **Content Studio** (`/studio`) | Everyone (free) | Content gap list, weekly planner (plan Sunday, film Monday, post Mon/Wed/Fri by default), script template, hashtag rules (3 to 5 tags about the video, brand + niche tags kept consistent, no #fyp/#viral/#explore), saved social handles. |
-| **AI scripts** | Premium + owner | Three hook options, a hook-setup-value-close script sized to the target length, a caption that asks a question, and video-specific hashtags. |
-| **Auto Editor** (`/editor`) | Premium + owner | Upload a raw take, get a 1080x1920 edit: pauses cut, punch-in zooms, opening zoom, word-by-word captions with highlighted words, on-screen hook, whoosh/hit sound effects, optional ducked music, progress bar, -14 LUFS loudness. See `lib/video/techniques.ts` for the research behind each step. |
-| **Agents** (`/dashboard`) | Owner only | CEO Agent plus 10 specialist agents (research, business development, product, marketing, sales, finance, operations, legal, customer relations, innovation). The CEO can hire new custom agents and delegate. |
-| **Plans** (`/pricing`) | | Basic is free. Premium is paid through Stripe. The `OWNER_EMAIL` account gets everything free. |
+| Stage | What works |
+|---|---|
+| 0. Foundation | Next.js 16 + Postgres, owner-only login, activity log, error log, background job queue, kill switch |
+| 1. Discovery | Official SAM.gov Get Opportunities API (v2). Solicitations, combined synopsis, sources sought and presolicitations for product PSCs. Daily API-call budget. Every version is stored with a field-level diff, and changes to deadlines, attachments, set-aside or place of performance are flagged until you acknowledge them. |
+| 2. Documents and extraction | Downloads every attachment (PDF, DOCX, XLSX, HTML, text). Claude extracts line items, delivery addresses (verbatim), deadlines, submission instructions and compliance requirements. Every value carries a document/page/quote citation, and the app checks each quote against the page text. Anything unverified is marked NEEDS HUMAN REVIEW. |
+| 3. Deadlines | Deadlines resolved in the solicitation's own time zone (EST/EDT mix-ups and "local time" handled conservatively). Conflicts between SAM.gov and the documents use the earlier time. Alerts at 14 days, 7 days, 72h, 24h and 6h (configurable). Internal back-schedule: supplier quotes, pricing, review, submission. A bid deadline is only marked done after you confirm the government acknowledged receipt. |
+| 5. Profit and scoring | Calculator in cents with contingency, margin table (minimum bid per target margin, maximum supplier cost), conservative/moderate/optimistic scenarios, cheapest supplier combination. Revenue is never invented. Score 0–100 (profit 30, feasibility 25, competition 15, availability 15, deadline 10, risk 5) with every reason labelled fact, estimate or assumption. Eligibility gates (set-aside you don't qualify for, AbilityOne, broker exclusions, PIEE without CAGE, inactive or expired notices) force DO NOT PURSUE regardless of score. |
+| 7. Spreadsheet | One .xlsx per opportunity with 8 tabs: Overview, Products, Delivery, Compliance, Suppliers, Calculator, Deadlines, Execution. Live formulas, conditional formatting, filters, and every line item. |
 
-## Safety rails for the agents
+Not built yet: supplier discovery (stage 4), supplier email with per-message approval and inbox monitoring (stage 6), bid-package drafting, email/SMS alert delivery, and the remaining stages in the plan.
 
-- Agents may research, plan, record and write on their own.
-- Anything that **spends money, contacts people, publishes, deploys or signs** becomes an approval request on the dashboard. Nothing happens until the owner approves.
-- Monthly budget and per-purchase limit (both $0 by default, so no spending is possible until the owner sets them).
-- Kill switch: one click stops every agent write.
-- Scheduled runs only happen when `AGENTS_AUTORUN=on`.
-- Opportunity scores are computed by code (first-year return / risk), not by the model.
+## Setup
 
-## Run it locally
+1. `npm install`
+2. Copy `.env.example` to `.env` and fill it in. You need Postgres, `AUTH_SECRET` (32+ characters), `OWNER_EMAIL`, a SAM.gov public API key, and an Anthropic API key for extraction.
+3. `npm run migrate`
+4. `npm run dev`, then sign in at http://localhost:3000 with `OWNER_EMAIL`. The first sign-in sets your password.
 
-```bash
-npm install
-cp .env.example .env.local   # fill in at least AUTH_SECRET and OWNER_EMAIL
-npm run dev
-```
+Run one discovery/analysis cycle from the command line with `npm run discover -- --force`.
 
-Without Supabase settings the site keeps data in memory (resets on restart).
+## Deploying on Railway
 
-Auto-edit from the command line (needs ffmpeg):
+1. Create a project from this repository (it builds with the Dockerfile).
+2. Add a Postgres service and set `DATABASE_URL=${{Postgres.DATABASE_URL}}` on the app.
+3. Set `AUTH_SECRET`, `OWNER_EMAIL`, `SAM_API_KEY`, `ANTHROPIC_API_KEY`, `CRON_SECRET`.
+4. Add a cron service (for example every 30 minutes) that runs:
+   `curl -fsS -H "Authorization: Bearer $CRON_SECRET" https://<your-app>/api/jobs/run`
+   Each run checks the kill switch, searches SAM.gov at most once every 20 hours, fires due alerts, then downloads and analyzes new or changed notices.
 
-```bash
-npx tsx scripts/auto-edit.ts raw.mp4 out.mp4 --hook "You're pricing this wrong" --script script.txt --emphasis "wrong,value"
-```
+SAM.gov allows about 10 API calls a day without an entity role, so the default budget is 8. Raise it in Settings if your key allows more.
 
-## Deploy on Railway (recommended)
+## Tests
 
-1. New Project, then Deploy from GitHub repo, pick this repo. `railway.json` tells Railway to build the `Dockerfile` (which installs ffmpeg for the auto editor).
-2. In the same project, add a **Postgres** database.
-3. On the web service's Variables tab set:
-   - `DATABASE_URL` = `${{Postgres.DATABASE_URL}}`
-   - `AUTH_SECRET` = `${{secret(64)}}`
-   - `OWNER_EMAIL` = your email
-   - `ANTHROPIC_API_KEY` = your key (for AI scripts and agents)
-4. Settings, Networking, Generate Domain.
+`npm test` runs the unit tests (calculations, deadline parsing, extraction verification, scoring gates, spreadsheet completeness). Set `TEST_DATABASE_URL` to a throwaway Postgres database to also run the end-to-end pipeline test. The spreadsheet formula test recalculates the workbook with LibreOffice when `soffice` is installed.
 
-The `records` table is created automatically on first request.
+## Safety rules built into the code
 
-Other hosts: any Docker host works the same way. On Vercel everything except the auto editor works (no ffmpeg there), and `vercel.json` schedules the daily agent cycle. With Supabase instead of Postgres, run `supabase/migrations/0001_init.sql` and set `SUPABASE_URL` and `SUPABASE_SERVICE_ROLE_KEY`.
-
-## Payments
-
-In Stripe, create a monthly Premium price, set `STRIPE_PREMIUM_PRICE_ID`, and add a webhook to `/api/billing/webhook` for `checkout.session.completed`, `customer.subscription.updated` and `customer.subscription.deleted`.
-
-## Checks
-
-```bash
-npm test          # unit tests
-npm run typecheck
-npm run build
-```
-
-## Not done yet
-
-- Posting straight to Instagram, TikTok, YouTube etc. needs each platform's developer app approval. Until then the studio gives you the caption and hashtags to paste.
-- Captions are timed from your script text. Word-accurate timing needs a speech-to-text service.
-- Approved agent actions (emails, purchases, deploys) are recorded but carried out by the owner; no outbound integrations are wired up yet.
+- The owner approves every outbound email, bid, quote acceptance, order, payment and signature. Approvals are tied to a hash of the exact content, so any edit needs a new approval.
+- Supplier names, prices, lead times and contacts only come from the owner or a cited source. Nothing is generated.
+- Government values that aren't in the documents stay blank and are flagged, never estimated.
+- Secrets are only reported as configured or missing, and the SAM.gov key is redacted from every log.

@@ -1,43 +1,49 @@
 import type { Metadata, Viewport } from "next";
 import Link from "next/link";
-import { isOwner } from "@/lib/auth";
+import { logout } from "@/app/actions";
 import { currentUser } from "@/lib/session";
 import "./globals.css";
 
 export const metadata: Metadata = {
-  title: "Empire",
-  description: "Plan, write and edit short-form videos with AI, and run your online business on autopilot.",
+  title: "Procurement Agent",
+  description: "Finds, analyzes and prepares government supply bids. Nothing is sent, bid, bought or paid without the owner's approval.",
 };
 
 export const viewport: Viewport = { width: "device-width", initialScale: 1 };
 
 export default async function RootLayout({ children }: { children: React.ReactNode }) {
-  const user = await currentUser();
+  const user = await currentUser().catch(() => null);
   return (
     <html lang="en">
       <body>
         <header className="site">
           <div className="wrap">
             <Link href="/" className="brand">
-              EMPIRE
+              PROCUREMENT AGENT
             </Link>
-            <nav>
-              <Link href="/studio">Content Studio</Link>
-              <Link href="/editor">Auto Editor</Link>
-              <Link href="/pricing">Pricing</Link>
-              {isOwner(user) && <Link href="/dashboard">Agents</Link>}
-            </nav>
+            {user && (
+              <nav>
+                <Link href="/">Opportunities</Link>
+                <Link href="/approvals">Approvals</Link>
+                <Link href="/activity">Activity</Link>
+                <Link href="/settings">Settings</Link>
+              </nav>
+            )}
             <span className="spacer" />
-            <nav>
-              {user ? <Link href="/account">Account</Link> : <Link href="/login">Log in</Link>}
-            </nav>
+            {user && (
+              <form action={logout}>
+                <button className="small">Log out</button>
+              </form>
+            )}
           </div>
         </header>
         <main>
           <div className="wrap">{children}</div>
         </main>
         <footer className="site">
-          <div className="wrap">Empire. AI-generated content should be reviewed before you post it.</div>
+          <div className="wrap">
+            AI extraction and scores are aids, not facts. Check every requirement against the official documents before bidding.
+          </div>
         </footer>
       </body>
     </html>

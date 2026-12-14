@@ -1,428 +1,264 @@
 "use server";
 
-import { cookies, headers } from "next/headers";
+import { cookies } from "next/headers";
 import { redirect } from "next/navigation";
 import { revalidatePath } from "next/cache";
-import {
-  createSessionToken,
-  hasFeature,
-  hashPassword,
-  normalizeEmail,
-  SESSION_COOKIE,
-  SESSION_MAX_AGE_SECONDS,
-  validEmail,
-  verifyPassword,
-} from "@/lib/auth";
-import { billingEnabled, createCheckoutUrl, createPortalUrl } from "@/lib/billing";
-import { aiEnabled } from "@/lib/ai";
-import { accountsOpen } from "@/lib/env";
-import { buildHashtags, hashtagProblems } from "@/lib/content";
-import { generateContent } from "@/lib/content-ai";
-import { ideaStarters, templateContent } from "@/lib/content-free";
-import { runCeoCycle } from "@/lib/agents/runtime";
-import { runAutopilot } from "@/lib/autopilot";
-import { writeVariants } from "@/lib/agents/free-writers";
-import { freeAiEnabled } from "@/lib/free-ai";
-import { planWeekFor } from "@/lib/planner";
-import { publishPost } from "@/lib/poster";
-import { requireOwner, requireUser } from "@/lib/session";
-import { getStore, newId, now } from "@/lib/store";
-import type { PostStatus, SocialPlatform } from "@/lib/types";
-import { SOCIAL_PLATFORMS } from "@/lib/types";
+import { analyzeOpportunity } from "@/lib/analyze";
+import { decideApproval as decide } from "@/lib/approvals";
+import { createSessionToken, hashPassword, isOwnerEmail, normalizeEmail, SESSION_COOKIE, SESSION_MAX_AGE_SECONDS, verifyPassword } from "@/lib/auth";
+import { runCycle } from "@/lib/cycle";
+import { ensureMigrated, newId, q, q1 } from "@/lib/db";
+import { logActivity, recordError } from "@/lib/log";
+import { saveCalcInputs, type StoredCalcInputs } from "@/lib/repo/calc";
+import { getSettings, saveSettings } from "@/lib/repo/settings";
+import { requireOwner } from "@/lib/session";
+import { STATUSES } from "@/lib/statuses";
 
 const str = (fd: FormData, k: string) => String(fd.get(k) ?? "").trim();
+/** Dollars typed by the owner → cents; blank → undefined. */
+const cents = (fd: FormData, k: string): number | undefined => {
+  const s = str(fd, k).replace(/[$,\s]/g, "");
+  if (!s) return undefined;
+  const n = Number(s);
+  if (!Number.isFinite(n)) throw new Error(`"${k}" is not a number`);
+  return Math.round(n * 100);
+};
+const pct = (fd: FormData, k: string): number | undefined => {
+  const s = str(fd, k).replace(/[%\s]/g, "");
+  return s ? Number(s) / 100 : undefined;
+};
 
-async function origin(): Promise<string> {
-  const h = await headers();
-  const host = h.get("x-forwarded-host") ?? h.get("host") ?? "localhost:3000";
-  const proto = h.get("x-forwarded-proto") ?? (host.startsWith("localhost") ? "http" : "https");
-  return process.env.PUBLIC_URL ?? `${proto}://${host}`;
-}
+// --- Login ------------------------------------------------------------------
 
-async function startSession(userId: string) {
-  (await cookies()).set(SESSION_COOKIE, createSessionToken(userId), {
+export async function login(fd: FormData) {
+  await ensureMigrated();
+  const email = normalizeEmail(str(fd, "email"));
+  const password = str(fd, "password");
+  if (!isOwnerEmail(email)) redirect("/login?error=Only+the+owner+account+(OWNER_EMAIL)+can+sign+in");
+  let user = await q1<{ id: string; password_hash: string }>("select id, password_hash from users where email = $1", [email]);
+  if (!user) {
+    // First sign-in creates the owner account.
+    if (password.length < 10) redirect("/login?error=Choose+a+password+of+at+least+10+characters");
+    const id = newId("usr");
+    await q("insert into users (id, email, password_hash) values ($1,$2,$3)", [id, email, await hashPassword(password)]);
+    user = { id, password_hash: "" };
+    await logActivity("owner", "Owner account created");
+  } else if (!(await verifyPassword(password, user.password_hash))) {
+    redirect("/login?error=Wrong+password");
+  }
+  (await cookies()).set(SESSION_COOKIE, createSessionToken(user.id), {
     httpOnly: true,
     sameSite: "lax",
     secure: process.env.NODE_ENV === "production",
     path: "/",
     maxAge: SESSION_MAX_AGE_SECONDS,
   });
-}
-
-// --- Accounts ---------------------------------------------------------------
-
-export async function signUp(fd: FormData) {
-  if (!accountsOpen()) redirect("/signup");
-  const email = normalizeEmail(str(fd, "email"));
-  const password = str(fd, "password");
-  if (!validEmail(email)) redirect("/signup?error=Enter+a+valid+email");
-  if (password.length < 8) redirect("/signup?error=Use+at+least+8+characters");
-  const store = getStore();
-  if (await store.userByEmail(email)) redirect("/login?error=That+email+already+has+an+account");
-  const user = await store.insert("users", {
-    id: newId("usr"),
-    email,
-    passwordHash: await hashPassword(password),
-    plan: "free",
-    stripeCustomerId: null,
-    createdAt: now(),
-  });
-  await store.audit(email, "signed_up", "");
-  await startSession(user.id);
-  redirect("/studio");
-}
-
-export async function logIn(fd: FormData) {
-  const email = normalizeEmail(str(fd, "email"));
-  const user = await getStore().userByEmail(email);
-  if (!user || !(await verifyPassword(str(fd, "password"), user.passwordHash))) {
-    redirect("/login?error=Wrong+email+or+password");
-  }
-  await startSession(user.id);
-  redirect("/studio");
-}
-
-export async function logOut() {
-  (await cookies()).delete(SESSION_COOKIE);
   redirect("/");
 }
 
-export async function startCheckout() {
-  const user = await requireUser();
-  if (!billingEnabled()) redirect("/pricing?error=Payments+are+not+switched+on+yet");
-  const url = await createCheckoutUrl({
-    userId: user.id,
-    email: user.email,
-    customerId: user.stripeCustomerId,
-    origin: await origin(),
-  });
-  redirect(url);
+export async function logout() {
+  (await cookies()).delete(SESSION_COOKIE);
+  redirect("/login");
 }
 
-export async function openBillingPortal() {
-  const user = await requireUser();
-  if (!user.stripeCustomerId || !billingEnabled()) redirect("/account");
-  redirect(await createPortalUrl(user.stripeCustomerId, await origin()));
-}
+// --- Discovery and analysis --------------------------------------------------
 
-// --- Content Studio ---------------------------------------------------------
-
-export async function saveContentSettings(fd: FormData) {
-  const user = await requireUser();
-  const days = fd.getAll("postingDays").map(Number).filter((d) => d >= 0 && d <= 6);
-  await getStore().updateContentSettings(user.id, {
-    brandTag: str(fd, "brandTag") || "#Empire",
-    nicheTags: str(fd, "nicheTags").split(/[\s,]+/).filter(Boolean).slice(0, 2),
-    audience: str(fd, "audience"),
-    postingDays: days.length ? days : [1, 3, 5],
-    planningDay: Number(str(fd, "planningDay") || 0),
-    filmingDay: Number(str(fd, "filmingDay") || 1),
-  });
-  revalidatePath("/studio");
-}
-
-export async function addIdea(fd: FormData) {
-  const user = await requireUser();
-  const question = str(fd, "question");
-  if (!question) return;
-  await getStore().insert("contentIdeas", {
-    id: newId("idea"),
-    userId: user.id,
-    question,
-    source: str(fd, "source") || "manual",
-    asks: 1,
-    status: "open",
-    createdAt: now(),
-  });
-  revalidatePath("/studio");
-}
-
-export async function bumpIdea(fd: FormData) {
-  const user = await requireUser();
-  const store = getStore();
-  const idea = await store.get("contentIdeas", str(fd, "id"));
-  if (!idea || idea.userId !== user.id) return;
-  await store.update("contentIdeas", idea.id, { asks: idea.asks + 1 });
-  revalidatePath("/studio");
-}
-
-/** Plan the coming week: turn the top ideas into posts on the posting days. */
-export async function planWeek() {
-  const user = await requireUser();
-  await planWeekFor(getStore(), user.id);
-  revalidatePath("/studio");
-}
-
-export async function createPost(fd: FormData) {
-  const user = await requireUser();
-  const store = getStore();
-  const settings = await store.contentSettings(user.id);
-  const topic = str(fd, "topic");
-  if (!topic) return;
-  const post = await store.insert("contentPosts", {
-    id: newId("post"),
-    userId: user.id,
-    ideaId: null,
-    topic,
-    script: null,
-    caption: "",
-    hashtags: buildHashtags([], settings),
-    platforms: ["instagram", "facebook"],
-    scheduledFor: str(fd, "scheduledFor") || null,
-    status: "idea",
-    approvalId: null,
-    createdAt: now(),
-  });
-  redirect(`/studio/posts/${post.id}`);
-}
-
-export async function generateForPost(fd: FormData) {
-  const user = await requireUser();
-  const id = str(fd, "id");
-  if (!hasFeature(user, "ai_content")) redirect(`/pricing?from=ai`);
-  if (!aiEnabled()) redirect(`/studio/posts/${id}?error=AI+is+not+set+up+on+this+server+yet`);
-  const store = getStore();
-  const post = await store.get("contentPosts", id);
-  if (!post || post.userId !== user.id) redirect("/studio");
-  const settings = await store.contentSettings(user.id);
-  let errorMsg = "";
-  try {
-    const g = await generateContent(post.topic, settings);
-    await store.update("contentPosts", id, {
-      script: g.script,
-      caption: g.caption,
-      hashtags: g.hashtags,
-      status: post.status === "idea" ? "scripted" : post.status,
-    });
-    await store.audit(user.email, "generated_script", post.topic);
-  } catch (err) {
-    errorMsg = err instanceof Error ? err.message : "Generation failed";
-  }
-  redirect(`/studio/posts/${id}${errorMsg ? `?error=${encodeURIComponent(errorMsg)}` : ""}`);
-}
-
-/** Free script writer: fills the post from templates, no paid AI. Open to every plan. */
-export async function writeFreeScript(fd: FormData) {
-  const user = await requireUser();
-  const id = str(fd, "id");
-  const store = getStore();
-  const post = await store.get("contentPosts", id);
-  if (!post || post.userId !== user.id) redirect("/studio");
-  const settings = await store.contentSettings(user.id);
-  if (freeAiEnabled()) {
-    const w = await writeVariants(post.topic, settings);
-    const best = w.variants[w.best];
-    await store.update("contentPosts", id, {
-      script: best.script,
-      caption: best.caption,
-      hashtags: best.hashtags,
-      scriptVariants: w.variants,
-      status: post.status === "idea" ? "scripted" : post.status,
-    });
-    if (w.error) redirect(`/studio/posts/${id}?error=${encodeURIComponent(`Free AI didn't answer, so templates were used. ${w.error}`)}`);
-  } else {
-    const variant = post.script ? Math.floor(Math.random() * 1000) : 0;
-    const g = templateContent(post.topic, settings, variant);
-    await store.update("contentPosts", id, {
-      script: g.script,
-      caption: g.caption,
-      hashtags: g.hashtags,
-      status: post.status === "idea" ? "scripted" : post.status,
-    });
-  }
-  redirect(`/studio/posts/${id}?saved=1`);
-}
-
-/** Add starter questions for the user's niche to the idea list, skipping ones already there. */
-export async function suggestIdeas() {
-  const user = await requireUser();
-  const store = getStore();
-  const settings = await store.contentSettings(user.id);
-  const existing = new Set((await store.listFor("contentIdeas", user.id)).map((i) => i.question.toLowerCase()));
-  for (const question of ideaStarters(settings)) {
-    if (existing.has(question.toLowerCase())) continue;
-    await store.insert("contentIdeas", {
-      id: newId("idea"),
-      userId: user.id,
-      question,
-      source: "starter",
-      asks: 1,
-      status: "open",
-      createdAt: now(),
-    });
-  }
-  revalidatePath("/studio");
-}
-
-export async function savePost(fd: FormData) {
-  const user = await requireUser();
-  const store = getStore();
-  const id = str(fd, "id");
-  const post = await store.get("contentPosts", id);
-  if (!post || post.userId !== user.id) redirect("/studio");
-  const settings = await store.contentSettings(user.id);
-  const hashtags = buildHashtags(str(fd, "hashtags").split(/[\s,]+/), { brandTag: "", nicheTags: [] });
-  const problems = hashtagProblems(hashtags);
-  const platforms = fd
-    .getAll("platforms")
-    .map(String)
-    .filter((p): p is SocialPlatform => SOCIAL_PLATFORMS.some((s) => s.id === p));
-  const script = post.script
-    ? {
-        ...post.script,
-        hook: str(fd, "hook") || post.script.hook,
-        setup: str(fd, "setup"),
-        valuePoints: [str(fd, "value0"), str(fd, "value1"), str(fd, "value2")].filter(Boolean),
-        close: str(fd, "close"),
-      }
-    : null;
-  await store.update("contentPosts", id, {
-    topic: str(fd, "topic") || post.topic,
-    caption: str(fd, "caption"),
-    hashtags: hashtags.length ? hashtags : buildHashtags([], settings),
-    platforms,
-    scheduledFor: str(fd, "scheduledFor") || null,
-    status: (str(fd, "status") as PostStatus) || post.status,
-    script,
-    autoPost: fd.get("autoPost") === "on",
-    videoUrl: /^https:\/\//.test(str(fd, "videoUrl")) ? str(fd, "videoUrl") : post.videoUrl ?? null,
-  });
-  const q = problems.length ? `?error=${encodeURIComponent(problems.join(" "))}` : "?saved=1";
-  redirect(`/studio/posts/${id}${q}`);
-}
-
-export async function connectAccount(fd: FormData) {
-  const user = await requireUser();
-  const platform = str(fd, "platform") as SocialPlatform;
-  if (!SOCIAL_PLATFORMS.some((p) => p.id === platform)) return;
-  const handle = str(fd, "handle").replace(/^@/, "");
-  if (!handle) return;
-  const store = getStore();
-  const existing = (await store.listFor("socialAccounts", user.id)).find((a) => a.platform === platform);
-  if (existing && existing.handle.toLowerCase() === handle.toLowerCase()) return;
-  // A new handle means a new login: the old token is dropped so nothing posts to the wrong account.
-  await store.insert("socialAccounts", {
-    id: existing?.id ?? newId("soc"),
-    userId: user.id,
-    platform,
-    handle,
-    status: "pending",
-    connectedAt: null,
-  });
-  revalidatePath("/studio");
-}
-
-export async function disconnectAccount(fd: FormData) {
-  const user = await requireUser();
-  const store = getStore();
-  const acct = await store.get("socialAccounts", str(fd, "id"));
-  if (!acct || acct.userId !== user.id) return;
-  await store.insert("socialAccounts", { id: acct.id, userId: user.id, platform: acct.platform, handle: acct.handle, status: "disconnected", connectedAt: null });
-  revalidatePath("/studio");
-}
-
-export async function setPostVideo(fd: FormData) {
-  const user = await requireUser();
-  const store = getStore();
-  const post = await store.get("contentPosts", str(fd, "id"));
-  const url = str(fd, "videoUrl");
-  if (!post || post.userId !== user.id || !/^https:\/\//.test(url)) return;
-  await store.update("contentPosts", post.id, { videoUrl: url, status: post.status === "posted" ? "posted" : "filmed" });
-  revalidatePath(`/studio/posts/${post.id}`);
-}
-
-export async function useVariant(fd: FormData) {
-  const user = await requireUser();
-  const store = getStore();
-  const post = await store.get("contentPosts", str(fd, "id"));
-  const v = post?.scriptVariants?.[Number(str(fd, "index"))];
-  if (!post || post.userId !== user.id || !v) return;
-  await store.update("contentPosts", post.id, { script: v.script, caption: v.caption, hashtags: v.hashtags });
-  redirect(`/studio/posts/${post.id}?saved=1`);
-}
-
-export async function postNow(fd: FormData) {
-  const user = await requireUser();
-  const store = getStore();
-  const post = await store.get("contentPosts", str(fd, "id"));
-  if (!post || post.userId !== user.id) redirect("/studio");
-  let q = "saved=1";
-  try {
-    const results = await publishPost(store, post);
-    const failed = results.filter((r) => !r.ok);
-    if (failed.length) q = `error=${encodeURIComponent(failed.map((r) => `${r.platform}: ${r.error}`).join(" "))}`;
-    await store.audit(user.email, "posted", post.topic);
-  } catch (err) {
-    q = `error=${encodeURIComponent(err instanceof Error ? err.message : "Posting failed")}`;
-  }
-  redirect(`/studio/posts/${post.id}?${q}`);
-}
-
-export async function toggleAutopilot() {
-  const user = await requireUser();
-  if (!hasFeature(user, "ai_content")) redirect("/pricing?from=autopilot");
-  const store = getStore();
-  const s = await store.contentSettings(user.id);
-  await store.updateContentSettings(user.id, { autopilot: !s.autopilot });
-  revalidatePath("/studio");
-}
-
-export async function runAutopilotNow() {
-  const user = await requireUser();
-  if (!hasFeature(user, "ai_content")) redirect("/pricing?from=autopilot");
-  await runAutopilot(getStore(), { userId: user.id, deadlineMs: 250_000 });
-  redirect("/studio?ran=1");
-}
-
-// --- Owner dashboard --------------------------------------------------------
-
-export async function saveOwnerSettings(fd: FormData) {
+export async function runNow() {
   await requireOwner();
-  const dollars = (k: string) => Math.max(0, Math.round(Number(str(fd, k) || 0) * 100));
-  await getStore().updateSettings({
-    ownerGoals: str(fd, "ownerGoals"),
-    monthlyBudgetCents: dollars("monthlyBudget"),
-    perActionLimitCents: dollars("perActionLimit"),
+  await logActivity("owner", "Ran discovery manually");
+  const report = await runCycle({ forceDiscovery: true, timeBudgetMs: 50_000 });
+  revalidatePath("/");
+  redirect(`/?ran=${encodeURIComponent(JSON.stringify(report))}`);
+}
+
+export async function reanalyze(fd: FormData) {
+  await requireOwner();
+  const id = str(fd, "id");
+  try {
+    await analyzeOpportunity(id);
+    await logActivity("owner", "Re-ran analysis", id);
+  } catch (e) {
+    await recordError("analyze", e, { opportunityId: id });
+  }
+  revalidatePath(`/opportunities/${id}`);
+}
+
+export async function setStatus(fd: FormData) {
+  await requireOwner();
+  const id = str(fd, "id");
+  const status = str(fd, "status");
+  if (!(STATUSES as readonly string[]).includes(status)) throw new Error("Unknown status");
+  if (status === "bid_submitted" && str(fd, "confirm") !== "yes") {
+    redirect(`/opportunities/${id}?error=${encodeURIComponent("Tick the box confirming you submitted the bid yourself.")}`);
+  }
+  await q("update opportunities set status = $2 where id = $1", [id, status]);
+  await logActivity("owner", `Status set to ${status}`, id);
+  revalidatePath(`/opportunities/${id}`);
+}
+
+export async function acknowledgeChanges(fd: FormData) {
+  await requireOwner();
+  const id = str(fd, "id");
+  await q("update opportunities set unacknowledged_changes = false where id = $1", [id]);
+  await logActivity("owner", "Reviewed SAM.gov changes", id);
+  revalidatePath(`/opportunities/${id}`);
+}
+
+// --- Calculator and quotes -----------------------------------------------------
+
+export async function saveCalculator(fd: FormData) {
+  await requireOwner();
+  const id = str(fd, "id");
+  const inputs: StoredCalcInputs = {
+    revenueCents: cents(fd, "revenue") ?? null,
+    manualProductCents: cents(fd, "manualProduct") ?? 0,
+    manualShippingCents: cents(fd, "manualShipping") ?? 0,
+    freightCents: cents(fd, "freight") ?? 0,
+    packagingCents: cents(fd, "packaging") ?? 0,
+    insuranceCents: cents(fd, "insurance") ?? 0,
+    adminCents: cents(fd, "admin") ?? 0,
+    subcontractCents: cents(fd, "subcontract") ?? 0,
+    otherCents: cents(fd, "other") ?? 0,
+    contingencyPct: pct(fd, "contingency") ?? 0.05,
+  };
+  await saveCalcInputs(id, inputs);
+  await logActivity("owner", "Updated calculator inputs", id, { ...inputs });
+  await analyzeOpportunity(id).catch((e) => recordError("analyze", e, { opportunityId: id }));
+  revalidatePath(`/opportunities/${id}`);
+}
+
+/** Records a quote the owner received. Supplier details come from the owner, not invented. */
+export async function addQuote(fd: FormData) {
+  await requireOwner();
+  const id = str(fd, "id");
+  const name = str(fd, "supplier");
+  if (!name) redirect(`/opportunities/${id}?error=Supplier+name+is+required#quotes`);
+  let supplier = await q1<{ id: string }>("select id from suppliers where lower(name) = lower($1)", [name]);
+  if (!supplier) {
+    supplier = { id: newId("sup") };
+    await q("insert into suppliers (id, name, website, email, phone, source_url, accessed_at) values ($1,$2,$3,$4,$5,$6, now())", [
+      supplier.id,
+      name,
+      str(fd, "website") || null,
+      str(fd, "email") || null,
+      str(fd, "phone") || null,
+      str(fd, "website") || "entered by owner",
+    ]);
+  }
+  await q(
+    `insert into quotes (id, opportunity_id, supplier_id, line_item_id, product_cost_cents, shipping_cents, lead_days, moq, payment_terms, expires_on, status, source, notes)
+     values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'received','manual',$11)`,
+    [
+      newId("quo"),
+      id,
+      supplier.id,
+      str(fd, "lineItem") || null,
+      cents(fd, "productCost") ?? null,
+      cents(fd, "shipping") ?? null,
+      str(fd, "leadDays") ? Number(str(fd, "leadDays")) : null,
+      str(fd, "moq") ? Number(str(fd, "moq")) : null,
+      str(fd, "terms") || null,
+      str(fd, "expires") || null,
+      str(fd, "notes") || null,
+    ],
+  );
+  await logActivity("owner", `Recorded quote from ${name}`, id);
+  await q("update opportunities set status = 'quotes_received' where id = $1 and status in ('new','analyzed','pursuing','awaiting_quotes')", [id]);
+  revalidatePath(`/opportunities/${id}`);
+}
+
+/** "Selected" only means "use in my calculator". It does not accept the quote with the supplier. */
+export async function setQuoteStatus(fd: FormData) {
+  await requireOwner();
+  const id = str(fd, "id");
+  const quoteId = str(fd, "quoteId");
+  const status = str(fd, "status");
+  if (!["received", "selected", "rejected"].includes(status)) throw new Error("Unknown quote status");
+  await q("update quotes set status = $3 where id = $2 and opportunity_id = $1", [id, quoteId, status]);
+  await logActivity("owner", `Quote marked ${status} (calculator only)`, id, { quoteId });
+  await analyzeOpportunity(id).catch((e) => recordError("analyze", e, { opportunityId: id }));
+  revalidatePath(`/opportunities/${id}`);
+}
+
+// --- Checklists ---------------------------------------------------------------
+
+export async function setRequirementStatus(fd: FormData) {
+  await requireOwner();
+  const id = str(fd, "id");
+  const status = str(fd, "status");
+  if (!["open", "done", "n_a"].includes(status)) throw new Error("Unknown status");
+  await q("update requirements set status = $3 where id = $2 and opportunity_id = $1", [id, str(fd, "reqId"), status]);
+  await logActivity("owner", `Requirement marked ${status}`, id, { reqId: str(fd, "reqId") });
+  revalidatePath(`/opportunities/${id}`);
+}
+
+/**
+ * Deadline status. Marking the bid deadline done needs explicit confirmation that the
+ * government acknowledged receipt: a sent email or upload is not proof of receipt.
+ */
+export async function setDeadlineStatus(fd: FormData) {
+  await requireOwner();
+  const id = str(fd, "id");
+  const deadlineId = str(fd, "deadlineId");
+  const status = str(fd, "status");
+  if (!["open", "done", "missed"].includes(status)) throw new Error("Unknown status");
+  const dl = await q1<{ kind: string }>("select kind from deadlines where id = $1 and opportunity_id = $2", [deadlineId, id]);
+  if (dl?.kind === "bid_submission" && status === "done" && str(fd, "receipt") !== "yes") {
+    redirect(`/opportunities/${id}?error=${encodeURIComponent("Confirm that the government acknowledged receipt before marking the bid deadline done.")}#deadlines`);
+  }
+  await q("update deadlines set status = $3, confirmed_at = case when $3 = 'done' then now() else null end where id = $2 and opportunity_id = $1", [id, deadlineId, status]);
+  await logActivity("owner", `Deadline marked ${status}`, id, { deadlineId, kind: dl?.kind });
+  revalidatePath(`/opportunities/${id}`);
+}
+
+// --- Settings and approvals -----------------------------------------------------
+
+export async function saveSettingsAction(fd: FormData) {
+  await requireOwner();
+  const cur = await getSettings();
+  const list = (k: string) =>
+    str(fd, k)
+      .split(/[,\n]/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+  const offsets = list("alertOffsets").map(Number).filter((n) => Number.isFinite(n) && n > 0);
+  await saveSettings({
+    businessProfile: {
+      ...cur.businessProfile,
+      legalName: str(fd, "legalName"),
+      samRegistered: fd.get("samRegistered") === "on",
+      uei: str(fd, "uei") || null,
+      cageCode: str(fd, "cageCode") || null,
+      smallBusiness: fd.get("smallBusiness") === "on",
+      certifications: list("certifications").map((c) => c.toLowerCase()),
+      naics: list("naics"),
+      maxUpfrontCents: cents(fd, "maxUpfront") ?? null,
+      hasPieeAccess: fd.get("hasPieeAccess") === "on",
+    },
+    alertOffsetsHours: offsets.length ? offsets : cur.alertOffsetsHours,
+    samDailyCallBudget: Math.max(1, Number(str(fd, "samBudget")) || cur.samDailyCallBudget),
+    searchProfile: {
+      ...cur.searchProfile,
+      ptypes: list("ptypes").map((p) => p.toLowerCase()),
+      extraKeywords: list("keywords"),
+      initialDaysBack: Math.min(364, Math.max(1, Number(str(fd, "daysBack")) || cur.searchProfile.initialDaysBack)),
+    },
   });
-  revalidatePath("/dashboard");
+  await logActivity("owner", "Settings saved");
+  revalidatePath("/settings");
+  redirect("/settings?saved=1");
 }
 
 export async function toggleKillSwitch() {
-  const owner = await requireOwner();
-  const store = getStore();
-  const s = await store.settings();
-  await store.updateSettings({ killSwitch: !s.killSwitch });
-  await store.audit(owner.email, s.killSwitch ? "kill_switch_off" : "kill_switch_on", "");
-  revalidatePath("/dashboard");
-}
-
-export async function decideApproval(fd: FormData) {
-  const owner = await requireOwner();
-  const store = getStore();
-  const approval = await store.get("approvals", str(fd, "id"));
-  if (!approval || approval.status !== "pending") return;
-  const approve = str(fd, "decision") === "approve";
-  await store.update("approvals", approval.id, {
-    status: approve ? "approved" : "rejected",
-    decidedAt: now(),
-  });
-  if (approve && approval.kind === "spend" && approval.amountCents > 0) {
-    // Record the commitment so the budget reflects it. Paying the vendor is still done by the owner.
-    await store.insert("ledger", {
-      id: newId("led"),
-      projectId: approval.projectId,
-      amountCents: -approval.amountCents,
-      description: approval.summary,
-      createdAt: now(),
-    });
-  }
-  await store.audit(owner.email, approve ? "approved" : "rejected", approval.summary);
-  revalidatePath("/dashboard");
-}
-
-export async function runCycleNow(fd: FormData) {
   await requireOwner();
-  if (!aiEnabled()) redirect("/dashboard?error=Set+ANTHROPIC_API_KEY+to+run+the+agents");
-  const result = await runCeoCycle(getStore(), str(fd, "note") || undefined);
-  redirect(`/dashboard?${result.refused ? `error=${encodeURIComponent(result.refused)}` : "ran=1"}`);
+  const s = await getSettings();
+  await saveSettings({ killSwitch: !s.killSwitch });
+  await logActivity("owner", s.killSwitch ? "Automation turned back on" : "Kill switch: automation stopped");
+  revalidatePath("/settings");
+}
+
+export async function decideApprovalAction(fd: FormData) {
+  await requireOwner();
+  await decide(str(fd, "approvalId"), str(fd, "decision") === "approve");
+  revalidatePath("/approvals");
 }
