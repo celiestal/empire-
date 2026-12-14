@@ -1,0 +1,126 @@
+import type { Extraction } from "@/lib/extraction/schema";
+import type { DocText } from "@/lib/extraction/verify";
+
+/** Test documents (invented for tests, not a real solicitation). */
+export const DOCS: DocText[] = [
+  {
+    name: "Solicitation W911S2-27-Q-0001.pdf",
+    pages: [
+      { page: 1, text: "COMBINED SYNOPSIS/SOLICITATION\nQuotes are due 15 January 2027 at 2:00 PM EST.\nQuestions must be submitted by 8 January 2027 12:00 PM EST." },
+      {
+        page: 2,
+        text: "CLIN 0001 Paper towels, multifold, white, 250 sheets per pack, 16 packs per case. Quantity: 1,200 CS\nCLIN 0002 Hand soap, foaming, 1000 mL refill. Quantity: 300 EA\nBrand name or equal.",
+      },
+      {
+        page: 3,
+        text: "Deliver to:\nBldg 10720, Supply Support Activity\n10720 Mount Belvedere Blvd\nFort Drum, NY 13602\nDelivery hours 0800-1500 Mon-Fri. FOB Destination.",
+      },
+    ],
+  },
+];
+
+const src = (page: number, quote: string) => ({ document: "Solicitation W911S2-27-Q-0001.pdf", page, section: null, quote });
+
+export function extractionFixture(): Extraction {
+  return {
+    summary: "Paper towels and hand soap for Fort Drum.",
+    line_items: [
+      {
+        line_no: { value: "0001", source: src(2, "CLIN 0001 Paper towels") },
+        name: { value: "Paper towels, multifold, white", source: src(2, "Paper towels, multifold, white") },
+        manufacturer: null,
+        brand: null,
+        model_number: null,
+        part_number: null,
+        nsn: null,
+        description: null,
+        specifications: { value: "250 sheets per pack", source: src(2, "250 sheets per pack") },
+        dimensions: null,
+        material: null,
+        color: { value: "white", source: src(2, "multifold, white") },
+        size: null,
+        weight: null,
+        packaging: { value: "16 packs per case", source: src(2, "16 packs per case") },
+        units_per_package: { value: 16, source: src(2, "16 packs per case"), basis: "stated" },
+        quantity: { value: 1200, source: src(2, "Quantity: 1,200 CS") },
+        unit_of_measure: { value: "CS", source: src(2, "Quantity: 1,200 CS") },
+        brand_requirement: { value: "brand_name_or_equal", source: src(2, "Brand name or equal.") },
+        substitutions_allowed: null,
+        acceptable_alternatives: null,
+        quality_standards: null,
+        shelf_life: null,
+        country_of_origin: null,
+        split_between_suppliers_allowed: null,
+        destination_labels: ["Fort Drum SSA"],
+        needs_verification: [],
+      },
+      {
+        line_no: { value: "0002", source: src(2, "CLIN 0002 Hand soap") },
+        name: { value: "Hand soap, foaming, 1000 mL refill", source: src(1, "Hand soap, foaming, 1000 mL refill") },
+        manufacturer: null,
+        brand: null,
+        model_number: null,
+        part_number: null,
+        nsn: null,
+        description: null,
+        specifications: null,
+        dimensions: null,
+        material: null,
+        color: null,
+        size: null,
+        weight: null,
+        packaging: null,
+        units_per_package: null,
+        quantity: { value: 300, source: src(2, "Quantity: 300 EA") },
+        unit_of_measure: { value: "EA", source: src(2, "300 EA") },
+        brand_requirement: null,
+        substitutions_allowed: null,
+        acceptable_alternatives: null,
+        quality_standards: null,
+        shelf_life: null,
+        country_of_origin: null,
+        split_between_suppliers_allowed: null,
+        destination_labels: ["Fort Drum SSA"],
+        needs_verification: [],
+      },
+    ],
+    destinations: [
+      {
+        label: "Fort Drum SSA",
+        address_verbatim: {
+          value: "Bldg 10720, Supply Support Activity\n10720 Mount Belvedere Blvd\nFort Drum, NY 13602",
+          source: src(3, "Bldg 10720, Supply Support Activity 10720 Mount Belvedere Blvd Fort Drum, NY 13602"),
+        },
+        building: { value: "10720", source: src(3, "Bldg 10720") },
+        street: null,
+        city: { value: "Fort Drum", source: src(3, "Fort Drum, NY 13602") },
+        state: { value: "NY", source: src(3, "Fort Drum, NY 13602") },
+        zip: { value: "13602", source: src(3, "Fort Drum, NY 13602") },
+        delivery_contact: null,
+        receiving_department: { value: "Supply Support Activity", source: src(3, "Supply Support Activity") },
+        delivery_hours: { value: "0800-1500 Mon-Fri", source: src(3, "Delivery hours 0800-1500 Mon-Fri") },
+        required_delivery_date: null,
+        delivery_window: null,
+        partial_deliveries_allowed: null,
+        shipping_method: null,
+        fob: { value: "Destination", source: src(3, "FOB Destination") },
+        freight_requirements: null,
+        packaging_and_labeling: null,
+        palletization: null,
+        special_handling: null,
+        appointment_required: null,
+        inspection_and_acceptance: null,
+        line_item_refs: ["0001", "0002"],
+      },
+    ],
+    deadlines: [
+      { kind: "bid_submission", label: "Quotes due", date: "2027-01-15", time: "14:00", timezone_text: "EST", raw_text: "15 January 2027 at 2:00 PM EST", source: src(1, "Quotes are due 15 January 2027 at 2:00 PM EST") },
+      { kind: "questions", label: "Questions due", date: "2027-01-08", time: "12:00", timezone_text: "EST", raw_text: "8 January 2027 12:00 PM EST", source: src(1, "Questions must be submitted by 8 January 2027 12:00 PM EST") },
+    ],
+    submission: { method: null, address_or_portal: null, instructions: null, evaluation_basis: null, required_forms: [] },
+    compliance: [{ category: "far_clause", requirement: "Buy American", classification: "mandatory", clause_number: "52.225-1", needs_professional_review: false, source: null }],
+    contract: {},
+    conflicts: [],
+    flags: [],
+  };
+}

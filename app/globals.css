@@ -76,3 +76,25 @@ ul.clean li { padding: 8px 0; border-bottom: 1px solid var(--line); }
 ul.clean li:last-child { border-bottom: 0; }
 pre { white-space: pre-wrap; word-break: break-word; background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 12px; font-size: 13px; }
 .price { font-size: 36px; font-weight: 800; }
+
+/* Procurement additions */
+.wrap { max-width: 1280px; }
+.stats { display: grid; gap: 12px; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); }
+.stat { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: 14px; }
+.stat .n { font-size: 26px; font-weight: 800; }
+.stat .l { color: var(--muted); font-size: 13px; }
+.filters { display: grid; gap: 10px; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); align-items: end; }
+.pill.high { color: var(--good); border-color: var(--good); }
+.pill.medium { color: var(--accent); border-color: var(--accent); }
+.pill.low { color: var(--muted); }
+.pill.dnp { color: var(--bad); border-color: var(--bad); }
+.pill.warn { color: #ffb347; border-color: #ffb347; }
+.fact { color: var(--good); }
+.estimate { color: var(--accent); }
+.assumption { color: #ffb347; }
+td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
+.verbatim { white-space: pre-wrap; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13px; }
+.inline-form { display: inline-flex; gap: 6px; align-items: center; margin: 0; }
+.inline-form select, .inline-form input { width: auto; padding: 4px 6px; }
+details summary { cursor: pointer; }
+.src { color: var(--muted); font-size: 12px; }
